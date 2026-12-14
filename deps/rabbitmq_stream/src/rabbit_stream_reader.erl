@@ -89,6 +89,7 @@
 %% publisher_id and subscription_id are encoded as a single byte on the wire.
 -define(MAX_PUBLISHERS_PER_CONNECTION, 256).
 -define(MAX_SUBSCRIPTIONS_PER_CONNECTION, 256).
+-define(MAX_SUBSCRIPTION_PROPERTIES, 512).
 
 -import(rabbit_stream_utils, [check_write_permitted/2,
                               check_read_permitted/3,
@@ -2003,7 +2004,7 @@ handle_frame_post_auth(Transport,
                                               MaxUncompressedSubEntryBatchSize} =
                            Connection,
                        State,
-                       {publish, Version, PublisherId, MessageCount, Messages}) ->
+                       {publish, Version, PublisherId, _MessageCount, Messages}) ->
     case Publishers of
         #{PublisherId := Publisher} ->
             #publisher{reference = Reference,
@@ -2012,8 +2013,7 @@ handle_frame_post_auth(Transport,
                        stream = Stream,
                        message_counters = Counters} =
                 Publisher,
-                increase_messages_received(Counters, MessageCount),
-                RejectedPublishingIds =
+                {WrittenCount, RejectedPublishingIds} =
                     rabbit_stream_utils:write_messages(Version, Leader,
                                                        Reference,
                                                        PublisherId,
@@ -2036,10 +2036,11 @@ handle_frame_post_auth(Transport,
                             increase_protocol_counter(?PRECONDITION_FAILED),
                             length(RejectedPublishingIds)
                     end,
-                %% credits are returned to the connection only when osiris
-                %% confirms a write, so only debit the entries that were
-                %% actually written, not the rejected ones
-                sub_credits(Credits, MessageCount - RejectedCount),
+                increase_messages_received(Counters,
+                                           WrittenCount + RejectedCount),
+                %% The frame's message count is client-controlled, so debit
+                %% what osiris will confirm.
+                sub_credits(Credits, WrittenCount),
                 {Connection, State};
         _ ->
             PublishingIds = publishing_ids_from_messages(Version, Messages),
@@ -2138,8 +2139,9 @@ handle_frame_post_auth(Transport,
                        {ok, Connection},
                        #stream_connection_state{consumers = Consumers} = State,
                        {request, CorrelationId,
-                        {subscribe, _, _, _, _, _}})
-                      when map_size(Consumers) >= ?MAX_SUBSCRIPTIONS_PER_CONNECTION ->
+                        {subscribe, _, _, _, _, Properties}})
+                      when map_size(Consumers) >= ?MAX_SUBSCRIPTIONS_PER_CONNECTION orelse
+                           map_size(Properties) > ?MAX_SUBSCRIPTION_PROPERTIES ->
     response(Transport,
              Connection,
              subscribe,

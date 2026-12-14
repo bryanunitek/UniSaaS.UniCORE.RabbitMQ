@@ -13,7 +13,7 @@
 -export([is_ssl/1, ssl_info/1, controlling_process/2, getstat/2, getstat_or_zero/2,
     recv/1, sync_recv/2, async_recv/3, getopts/2,
     setopts/2, send/2, close/1, fast_close/1, sockname/1, peername/1,
-    peercert/1, connection_string/2, socket_ends/2, is_loopback/1,
+    peercert/1, connection_string/2, socket_ends/2, ends_to_string/1, is_loopback/1,
     tcp_host/1, unwrap_socket/1, maybe_get_proxy_socket/1,
     hostname/0, getifaddrs/0, proxy_ssl_info/2,
     dist_info/0]).
@@ -86,6 +86,7 @@
 %%---------------------------------------------------------------------------
 
 -define(SSL_CLOSE_TIMEOUT, 5000).
+-define(RDNS_TIMEOUT, 5000).
 
 -define(IS_SSL(Sock), is_tuple(Sock)
     andalso (element(1, Sock) =:= sslsocket)).
@@ -272,22 +273,30 @@ peercert(Sock)   when is_port(Sock) -> nossl.
 
 connection_string(Sock, Direction) ->
     case socket_ends(Sock, Direction) of
-        {ok, {FromAddress, FromPort, ToAddress, ToPort}} ->
-            {ok, rabbit_misc:format(
-                   "~ts:~tp -> ~ts:~tp",
-                   [maybe_ntoab(FromAddress), FromPort,
-                    maybe_ntoab(ToAddress),   ToPort])};
+        {ok, Ends} ->
+            {ok, ends_to_string(Ends)};
         Error ->
             Error
     end.
+
+ends_to_string({FromAddress, FromPort, ToAddress, ToPort}) ->
+    rabbit_misc:format("~ts:~tp -> ~ts:~tp",
+                       [maybe_ntoab(FromAddress), FromPort,
+                        maybe_ntoab(ToAddress),   ToPort]).
 
 socket_ends(Sock, Direction) when ?IS_SSL(Sock);
                                   is_port(Sock) ->
     {From, To} = sock_funs(Direction),
     case {From(Sock), To(Sock)} of
         {{ok, {FromAddress, FromPort}}, {ok, {ToAddress, ToPort}}} ->
-            {ok, {rdns(FromAddress), FromPort,
-                rdns(ToAddress),   ToPort}};
+            case Direction of
+                inbound ->
+                    {ok, {rdns(FromAddress), FromPort,
+                          local_rdns(ToAddress), ToPort}};
+                outbound ->
+                    {ok, {local_rdns(FromAddress), FromPort,
+                          rdns(ToAddress), ToPort}}
+            end;
         {{error, _Reason} = Error, _} ->
             Error;
         {_, {error, _Reason} = Error} ->
@@ -325,9 +334,12 @@ tcp_host({0,0,0,0,0,0,0,0}) ->
     hostname();
 
 tcp_host(IPAddress) ->
-    case inet:gethostbyaddr(IPAddress) of
+    %% The native resolver ignores the timeout of `inet:gethostbyaddr/2`.
+    try erpc:call(node(), inet, gethostbyaddr, [IPAddress], ?RDNS_TIMEOUT) of
         {ok, #hostent{h_name = Name}} -> Name;
         {error, _Reason} -> rabbit_misc:ntoa(IPAddress)
+    catch
+        _:_ -> rabbit_misc:ntoa(IPAddress)
     end.
 
 hostname() ->
@@ -364,6 +376,22 @@ rdns(Addr) ->
     case application:get_env(rabbit, reverse_dns_lookups) of
         {ok, true} -> list_to_binary(tcp_host(Addr));
         _          -> Addr
+    end.
+
+local_rdns(Addr) ->
+    case application:get_env(rabbit, reverse_dns_lookups) of
+        {ok, true} ->
+            Key = {?MODULE, local_rdns, Addr},
+            case persistent_term:get(Key, undefined) of
+                undefined ->
+                    Host = rdns(Addr),
+                    persistent_term:put(Key, Host),
+                    Host;
+                Host ->
+                    Host
+            end;
+        _ ->
+            Addr
     end.
 
 sock_funs(inbound)  -> {fun peername/1, fun sockname/1};

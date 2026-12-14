@@ -101,9 +101,12 @@ duplicate_client_id(Config) -> mqtt_shared_SUITE:?FUNCTION_NAME(Config).
 publish_to_all_queue_types_qos0(Config) -> mqtt_shared_SUITE:?FUNCTION_NAME(Config).
 publish_to_all_queue_types_qos1(Config) -> mqtt_shared_SUITE:?FUNCTION_NAME(Config).
 maintenance(Config) -> mqtt_shared_SUITE:?FUNCTION_NAME(Config).
+clear_permissions_disconnects_subscriber_on_other_node(Config) -> mqtt_shared_SUITE:?FUNCTION_NAME(Config).
 notify_consumer_classic_queue_deleted(Config) -> mqtt_shared_SUITE:?FUNCTION_NAME(Config).
 notify_consumer_quorum_queue_deleted(Config) -> mqtt_shared_SUITE:?FUNCTION_NAME(Config).
 notify_consumer_qos0_queue_deleted(Config) -> mqtt_shared_SUITE:?FUNCTION_NAME(Config).
 consumer_timeout_quorum_queue(Config) -> mqtt_shared_SUITE:?FUNCTION_NAME(Config).
+subscribe_replaces_queue_declared_by_old_connection(Config) -> mqtt_shared_SUITE:?FUNCTION_NAME(Config).
+subscribe_uses_queue_declared_by_old_connection(Config) -> mqtt_shared_SUITE:?FUNCTION_NAME(Config).
 zero_session_expiry_interval_disconnect_client(Config) -> mqtt_shared_SUITE:?FUNCTION_NAME(Config).
 zero_session_expiry_disconnect_autodeletes_qos0_queue(Config) -> mqtt_shared_SUITE:?FUNCTION_NAME(Config).

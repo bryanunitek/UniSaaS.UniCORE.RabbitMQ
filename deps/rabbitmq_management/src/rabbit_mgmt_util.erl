@@ -17,11 +17,11 @@
          is_authorized_vhost_visible/2,
          is_authorized_vhost_visible_for_monitoring/2,
          is_authorized_global_parameters/2]).
--export([user/1]).
+-export([user/1, close_reason/1, get_node/1]).
 -export([bad_request/3, bad_request/4, service_unavailable/3, bad_request_exception/4,
          internal_server_error/3, internal_server_error/4, precondition_failed/3,
          id/2, parse_bool/1, parse_int/1, redirect_to_home/3, timeout/2]).
--export([with_decode/4, with_ids/4, not_found/3]).
+-export([decode_json/1, with_decode/4, with_ids/4, not_found/3]).
 -export([with_channel/4, with_channel/5]).
 -export([props_to_method/2, props_to_method/4]).
 -export([all_or_one_vhost/2, reply/3, responder_map/1,
@@ -903,16 +903,31 @@ decode(Keys, Body) ->
     end.
 
 -define(DECODE_MAX_HEAP_SIZE_WORDS, 8_000_000).
+-define(DECODE_MAX_INTEGER_BYTES, 32).
 
 decode_with_heap_limit(Body) ->
     Previous = erlang:process_flag(max_heap_size,
                                    #{size => ?DECODE_MAX_HEAP_SIZE_WORDS,
                                      kill => true}),
     try
-        rabbit_json:decode(Body)
+        decode_json(Body)
     after
         erlang:process_flag(max_heap_size, Previous)
     end.
+
+-spec decode_json(binary()) -> json:decode_value().
+decode_json(Body) ->
+    {Val, ok, Rest} = json:decode(Body, ok, #{integer => fun decode_integer/1}),
+    ok = skip_whitespace(Rest),
+    Val.
+
+decode_integer(Bin) when byte_size(Bin) =< ?DECODE_MAX_INTEGER_BYTES ->
+    binary_to_integer(Bin).
+
+skip_whitespace(<<C, Rest/binary>>) when C =:= $\s; C =:= $\t; C =:= $\r; C =:= $\n ->
+    skip_whitespace(Rest);
+skip_whitespace(<<>>) ->
+    ok.
 
 -type parsed_json() :: map() | atom() | binary().
 -spec decode(binary()) -> {ok, parsed_json()} | {error, term()}.
@@ -948,7 +963,25 @@ get_or_missing(K, L) ->
 get_node(Props) ->
     case maps:get(<<"node">>, Props, undefined) of
         undefined -> {ok, node()};
-        N         -> rabbit_nodes:resolve_member(binary_to_list(N))
+        N         -> resolve_node(N)
+    end.
+
+-spec resolve_node(term()) -> {ok, node()} | {error, not_member | invalid_node}.
+resolve_node(N) when not is_binary(N); byte_size(N) > 1020 ->
+    {error, invalid_node};
+resolve_node(N) ->
+    case unicode:characters_to_list(N) of
+        L when is_list(L), length(L) =< 255 ->
+            rabbit_nodes:resolve_member(binary_to_list(N));
+        _ ->
+            {error, invalid_node}
+    end.
+
+-spec close_reason(cowboy_req:req()) -> string().
+close_reason(ReqData) ->
+    case cowboy_req:header(<<"x-reason">>, ReqData) of
+        undefined -> "Closed via management plugin";
+        V         -> binary_to_list(binary:part(V, 0, min(255, byte_size(V))))
     end.
 
 direct_request(MethodName, Transformers, Extra, ErrorMsg, ReqData,
@@ -957,6 +990,8 @@ direct_request(MethodName, Transformers, Extra, ErrorMsg, ReqData,
       fun(VHost, Props, ReqData1) ->
               Method = props_to_method(MethodName, Props, Transformers, Extra),
               case get_node(Props) of
+              {error, invalid_node} ->
+                  bad_request(<<"Invalid node name">>, ReqData1, Context);
               {error, not_member} ->
                   N = maps:get(<<"node">>, Props, <<>>),
                   Msg = io_lib:format("Node ~ts is not a cluster member", [N]),

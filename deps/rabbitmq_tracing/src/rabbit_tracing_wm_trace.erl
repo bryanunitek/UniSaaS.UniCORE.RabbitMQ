@@ -33,10 +33,11 @@ allowed_methods(ReqData, Context) ->
     {[<<"HEAD">>, <<"GET">>, <<"PUT">>, <<"DELETE">>], ReqData, Context}.
 
 resource_exists(ReqData, Context) ->
-    {case trace(ReqData, Context) of
-         not_found -> false;
-         _         -> true
-     end, ReqData, Context}.
+    case trace(ReqData, Context) of
+        not_found           -> {false, ReqData, Context};
+        {stop, _, _} = Stop -> Stop;
+        _                   -> {true, ReqData, Context}
+    end.
 
 to_json(ReqData, Context) ->
     rabbit_mgmt_util:reply(trace(ReqData, Context), ReqData, Context).
@@ -106,7 +107,7 @@ val_format(_ReqData, _Context, _VHost, _Name, Trace) ->
 val_create(ReqData, Context, VHost, Name, Trace) ->
     case rabbit_tracing_util:apply_on_node(
            ReqData, Context, rabbit_tracing_traces, create,
-           [VHost, Name, maps:to_list(Trace)]) of
+           [VHost, Name, maps:to_list(rabbit_mgmt_format:copy_binaries(Trace))]) of
         {ok, _} -> ok;
         _       -> ?ERR
     end.

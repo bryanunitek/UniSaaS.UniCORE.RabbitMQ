@@ -64,6 +64,7 @@ sub_groups() ->
       [anonymous_auth_failure,
        user_credentials_auth,
        ssl_user_auth_success,
+       ssl_user_colon_in_cert_name,
        ssl_user_vhost_not_allowed,
        ssl_user_vhost_parameter_mapping_success,
        ssl_user_vhost_parameter_mapping_not_allowed,
@@ -107,6 +108,9 @@ sub_groups() ->
        session_resume_revokes_qos0_subscription_on_topic_permission_change,
        session_resume_by_different_user_does_not_inherit_subscription,
        session_resume_rejects_connect_when_any_subscription_loses_topic_access,
+       clear_permissions_disconnects_subscriber,
+       topic_permission_change_disconnects_subscriber,
+       first_topic_permission_disconnects_subscriber,
        will_queue_create_permission_queue_read,
        will_queue_create_permission_exchange_write,
        will_queue_publish_permission_exchange_write,
@@ -119,6 +123,8 @@ sub_groups() ->
        topic_write_permission,
        topic_write_permission_variable_expansion,
        topic_write_permission_client_id_regex_not_injected,
+       topic_read_permission_client_id_with_wildcard_word,
+       session_resume_rejects_connect_for_client_id_with_wildcard_word,
        loopback_user_connects_from_remote_host,
        connect_permission
       ]
@@ -287,6 +293,15 @@ init_per_testcase(T = ssl_user_vhost_parameter_mapping_not_allowed, Config) ->
     VhostForCertUser = ?config(temp_vhost_for_ssl_user, Config2),
     ok = rabbit_ct_broker_helpers:clear_permissions(Config2, User, VhostForCertUser),
     testcase_started(Config2, T);
+init_per_testcase(T = ssl_user_colon_in_cert_name, Config) ->
+    User = <<"/:cert-user">>,
+    ok = rabbit_ct_broker_helpers:add_user(Config, 0, User, ""),
+    ok = set_full_permissions(Config, User, <<"/">>),
+    %% The name of the generated client certificate has no colon.
+    rabbit_ct_broker_helpers:setup_meck(Config),
+    ok = rpc(Config, 0, meck, new, [rabbit_ssl, [no_link, passthrough]]),
+    ok = rpc(Config, 0, meck, expect, [rabbit_ssl, peer_cert_auth_name, 1, User]),
+    testcase_started(rabbit_ct_helpers:set_config(Config, {temp_ssl_user, User}), T);
 init_per_testcase(T = user_credentials_auth, Config) ->
     User = <<"new-user">>,
     Pass = <<"new-user-pass">>,
@@ -428,6 +443,11 @@ end_per_testcase(TestCase, Config) when TestCase == ssl_user_vhost_parameter_map
     ok = rabbit_ct_broker_helpers:clear_global_parameter(Config, mqtt_default_vhosts),
     close_all_connections(Config),
     rabbit_ct_helpers:testcase_finished(Config, TestCase);
+end_per_testcase(T = ssl_user_colon_in_cert_name, Config) ->
+    ok = rpc(Config, 0, meck, unload, [rabbit_ssl]),
+    delete_cert_user(Config),
+    close_all_connections(Config),
+    rabbit_ct_helpers:testcase_finished(Config, T);
 end_per_testcase(user_credentials_auth, Config) ->
     User = ?config(new_user, Config),
     {ok,_} = rabbit_ct_broker_helpers:rabbitmqctl(Config, 0, ["delete_user", User]),
@@ -524,7 +544,11 @@ end_per_testcase(T, Config)
   when T == session_resume_revokes_subscription_on_topic_permission_change;
        T == session_resume_revokes_qos0_subscription_on_topic_permission_change;
        T == session_resume_by_different_user_does_not_inherit_subscription;
-       T == session_resume_rejects_connect_when_any_subscription_loses_topic_access ->
+       T == session_resume_rejects_connect_when_any_subscription_loses_topic_access;
+       T == topic_read_permission_client_id_with_wildcard_word;
+       T == session_resume_rejects_connect_for_client_id_with_wildcard_word;
+       T == topic_permission_change_disconnects_subscriber;
+       T == first_topic_permission_disconnects_subscriber ->
     %% Best-effort: a failed assertion above skips the test's own cleanup.
     catch set_topic_permissions(".*", ".*", Config),
     catch rabbit_ct_broker_helpers:rabbitmqctl(
@@ -551,6 +575,9 @@ anonymous_auth_failure(Config) ->
     expect_authentication_failure(fun connect_anonymous/1, Config).
 
 ssl_user_auth_success(Config) ->
+    expect_successful_connection(fun connect_ssl/1, Config).
+
+ssl_user_colon_in_cert_name(Config) ->
     expect_successful_connection(fun connect_ssl/1, Config).
 
 ssl_user_auth_failure(Config) ->
@@ -1265,6 +1292,60 @@ publish_permission_will_message(Config) ->
              ]),
     ok = emqtt:disconnect(Sub).
 
+clear_permissions_disconnects_subscriber(Config) ->
+    set_permissions(".*", ".*", ".*", Config),
+    Topic = <<"orders/new">>,
+    C = open_mqtt_connection(Config),
+    {ok, _, [1]} = emqtt:subscribe(C, <<"orders/#">>, qos1),
+    {ok, _} = emqtt:publish(C, Topic, <<"m1">>, qos1),
+    ok = expect_publishes(C, Topic, [<<"m1">>]),
+
+    process_flag(trap_exit, true),
+    ok = rabbit_ct_broker_helpers:clear_permissions(
+           Config, ?config(mqtt_user, Config), ?config(mqtt_vhost, Config)),
+    receive {'EXIT', C, _} -> ok
+    after 30_000 -> ct:fail(missing_exit)
+    end.
+
+topic_permission_change_disconnects_subscriber(Config) ->
+    set_permissions(".*", ".*", ".*", Config),
+    set_topic_permissions("^orders\\.", "^orders\\.", Config),
+    Topic = <<"orders/new">>,
+    C = open_mqtt_connection(Config),
+    {ok, _, [1]} = emqtt:subscribe(C, <<"orders/#">>, qos1),
+    SetTopicPermissions =
+        fun(Pattern) ->
+                ok = rpc(Config, 0, rabbit_auth_backend_internal,
+                         set_topic_permissions_with_a_narrowing_check,
+                         [?config(mqtt_user, Config), ?config(mqtt_vhost, Config),
+                          <<"amq.topic">>, Pattern, Pattern, <<"acting-user">>])
+        end,
+
+    SetTopicPermissions(<<"^orders\\.">>),
+    {ok, _} = emqtt:publish(C, Topic, <<"m1">>, qos1),
+    ok = expect_publishes(C, Topic, [<<"m1">>]),
+
+    process_flag(trap_exit, true),
+    SetTopicPermissions(<<"^public\\.">>),
+    receive {'EXIT', C, _} -> ok
+    after 30_000 -> ct:fail(missing_exit)
+    end.
+
+first_topic_permission_disconnects_subscriber(Config) ->
+    set_permissions(".*", ".*", ".*", Config),
+    ok = rpc(Config, 0, rabbit_auth_backend_internal, clear_topic_permissions,
+             [?config(mqtt_user, Config), ?config(mqtt_vhost, Config), <<"acting-user">>]),
+    C = open_mqtt_connection(Config),
+    {ok, _, [1]} = emqtt:subscribe(C, <<"orders/#">>, qos1),
+    process_flag(trap_exit, true),
+    ok = rpc(Config, 0, rabbit_auth_backend_internal,
+             set_topic_permissions_with_a_narrowing_check,
+             [?config(mqtt_user, Config), ?config(mqtt_vhost, Config),
+              <<"amq.topic">>, <<"^public\\.">>, <<"^public\\.">>, <<"acting-user">>]),
+    receive {'EXIT', C, _} -> ok
+    after 30_000 -> ct:fail(missing_exit)
+    end.
+
 topic_read_permission(Config) ->
     set_permissions(".*", ".*", ".*", Config),
     set_topic_permissions("^allow-write\\..*", "^allow-read\\..*", Config),
@@ -1353,6 +1434,45 @@ topic_write_permission_client_id_regex_not_injected(Config) ->
                 fun () -> stop end}
              ]),
     ok.
+
+topic_read_permission_client_id_with_wildcard_word(Config) ->
+    set_permissions(".*", ".*", ".*", Config),
+    set_topic_permissions(".*", "^devices\\.{client_id}\\.", Config),
+    User = ?config(mqtt_user, Config),
+    Password = ?config(mqtt_password, Config),
+    {ok, C1} = connect_user(User, Password, Config, <<"d1">>),
+    {ok, _} = emqtt:connect(C1),
+    {ok, _, [1]} = emqtt:subscribe(C1, <<"devices/d1/inbox">>, qos1),
+    ok = emqtt:disconnect(C1),
+
+    {ok, C2} = connect_user(User, Password, Config, <<"*">>),
+    {ok, _} = emqtt:connect(C2),
+    process_flag(trap_exit, true),
+    ExpectedReasonCode = suback_error_code(?RC_NOT_AUTHORIZED, Config),
+    {ok, _, [ExpectedReasonCode]} = emqtt:subscribe(C2, <<"devices/+/inbox">>, qos1),
+    ok = assert_connection_closed(C2).
+
+session_resume_rejects_connect_for_client_id_with_wildcard_word(Config) ->
+    User = ?config(mqtt_user, Config),
+    set_full_permissions(Config, User, ?config(mqtt_vhost, Config)),
+    set_topic_permissions(".*", ".*", Config),
+    Password = ?config(mqtt_password, Config),
+    {ok, C1} = connect_user(User, Password, Config, <<"*">>, non_clean_sess_opts()),
+    {ok, _} = emqtt:connect(C1),
+    {ok, _, [1]} = emqtt:subscribe(C1, <<"devices/+/inbox">>, qos1),
+    ok = emqtt:disconnect(C1),
+
+    set_topic_permissions(".*", "^devices\\.{client_id}\\.", Config),
+    {ok, C2} = connect_user(User, Password, Config, <<"*">>, non_clean_sess_opts()),
+    unlink(C2),
+    process_flag(trap_exit, true),
+    ExpectedError = expected_topic_access_error(Config),
+    ?assertMatch({error, {ExpectedError, _}}, emqtt:connect(C2)),
+
+    set_topic_permissions(".*", ".*", Config),
+    {ok, C3} = connect_user(User, Password, Config, <<"*">>, [{clean_start, true}]),
+    {ok, _} = emqtt:connect(C3),
+    ok = emqtt:disconnect(C3).
 
 loopback_user_connects_from_remote_host(Config) ->
     set_permissions(".*", ".*", ".*", Config),

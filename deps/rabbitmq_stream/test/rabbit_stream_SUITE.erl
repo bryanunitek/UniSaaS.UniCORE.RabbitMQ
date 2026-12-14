@@ -18,7 +18,7 @@
 -module(rabbit_stream_SUITE).
 
 -include_lib("eunit/include/eunit.hrl").
--include_lib("rabbit_common/include/rabbit.hrl").
+-include_lib("rabbitmq_stream/src/rabbit_stream_reader.hrl").
 -include_lib("amqp10_common/include/amqp10_framing.hrl").
 -include_lib("rabbitmq_ct_helpers/include/rabbit_assert.hrl").
 -include_lib("rabbitmq_stream_common/include/rabbit_stream.hrl").
@@ -51,6 +51,7 @@ groups() ->
        sub_entry_batch_validation,
        sub_entry_batch_validation_fail_fast_partial_write,
        credit_accounting_after_sub_entry_batch_rejection,
+       credit_accounting_ignores_publish_message_count,
        publish_v2_no_filter_value_to_unknown_publisher,
        test_super_stream_creation_deletion,
        test_gc_consumers,
@@ -92,6 +93,7 @@ groups() ->
        test_consumer_with_too_long_reference_errors,
        declare_publisher_max_reached,
        subscribe_max_reached,
+       subscribe_max_properties_exceeded,
        subscribe_unsubscribe_should_create_events,
        oversized_frame_rejected_pre_auth,
        oversized_frame_rejected_pre_auth_below_configured_ceiling,
@@ -502,7 +504,10 @@ update_secret_should_close_connection_if_unauthorized_vhost(Config) ->
     C1 = test_peer_properties(T, S, C0),
     Username = <<"other">>,
     C2 = test_authenticate(T, S, C1, Username),
-    ok = rabbit_ct_broker_helpers:clear_permissions(Config, Username, <<"/">>),
+    %% This call avoids emitting a `permission_deleted` event,
+    %% which closes the connection.
+    ok = rabbit_ct_broker_helpers:rpc(Config, 0, rabbit_db_user, clear_user_permissions,
+                                      [Username, <<"/">>]),
     _C3 = expect_unsuccessful_authentication(
             try_authenticate(gen_tcp, S, C2, <<"PLAIN">>, Username, Username),
             ?RESPONSE_VHOST_ACCESS_FAILURE),
@@ -686,6 +691,50 @@ credit_accounting_after_sub_entry_batch_rejection(Config) ->
     _C8 = test_close(Transport, S, C7),
     closed = wait_for_socket_close(Transport, S, 10),
     ok.
+
+credit_accounting_ignores_publish_message_count(Config) ->
+    Stream = atom_to_binary(?FUNCTION_NAME, utf8),
+    Transport = gen_tcp,
+    Port = get_stream_port(Config),
+    Opts = [{active, false}, {mode, binary}],
+    {ok, S} = Transport:connect("localhost", Port, Opts),
+    C0 = rabbit_stream_core:init(0),
+    C1 = test_peer_properties(Transport, S, C0),
+    C2 = test_authenticate(Transport, S, C1),
+    C3 = test_create_stream(Transport, S, Stream, C2),
+    PublisherId = 1,
+    C4 = test_declare_publisher(Transport, S, PublisherId, Stream, C3),
+    Credits = connection_credits(Config, S),
+
+    C5 = lists:foldl(
+           fun({PublishingId, MessageCount}, C) ->
+                   Entry = <<PublishingId:64, 0:1, 5:31, "hello">>,
+                   ok = Transport:send(S, frame({publish, PublisherId,
+                                                 MessageCount, [Entry]})),
+                   {Cmd, CNext} = receive_commands(Transport, S, C),
+                   ?assertEqual({publish_confirm, PublisherId, [PublishingId]},
+                                Cmd),
+                   ?assertEqual(Credits, connection_credits(Config, S)),
+                   CNext
+           end, C4, [{1, 0}, {2, 10}]),
+
+    C6 = test_delete_stream(Transport, S, Stream, C5),
+    _C7 = test_close(Transport, S, C6),
+    closed = wait_for_socket_close(Transport, S, 10),
+    ok.
+
+connection_credits(Config, Socket) ->
+    {ok, {_, LocalPort}} = inet:sockname(Socket),
+    rpc(Config, 0, ?MODULE, connection_credits_on_node, [LocalPort]).
+
+connection_credits_on_node(PeerPort) ->
+    [Credits] = [atomics:get(Ref, 1)
+                 || Pid <- rabbit_stream:list(<<"/">>),
+                    {_, Data} <- [sys:get_state(Pid)],
+                    #stream_connection{peer_port = P, credits = Ref}
+                        <- tuple_to_list(Data),
+                    P =:= PeerPort],
+    Credits.
 
 %% A publish_v2 frame with no filter value, addressed to an
 %% unknown publisher ID, used to crash the reader (function_clause) instead
@@ -2003,6 +2052,19 @@ subscribe_max_reached(Config) ->
   test_close(T, S, C5),
   ok.
 
+subscribe_max_properties_exceeded(Config) ->
+  T = gen_tcp,
+  Stream = atom_to_binary(?FUNCTION_NAME, utf8),
+  {S, C0} = connect_and_authenticate(T, Config),
+  C1 = test_create_stream(T, S, Stream, C0),
+  Props = fun(N) -> #{integer_to_binary(I) => <<>> || I <- lists:seq(1, N)} end,
+  C2 = test_subscribe(T, S, 0, Stream, Props(513),
+                      ?RESPONSE_CODE_PRECONDITION_FAILED, C1),
+  C3 = test_subscribe(T, S, 0, Stream, Props(512), ?RESPONSE_CODE_OK, C2),
+  C4 = test_delete_stream(T, S, Stream, C3),
+  test_close(T, S, C4),
+  ok.
+
 subscribe_unsubscribe_should_create_events(Config) ->
     HandlerMod = rabbit_list_test_event_handler,
     rabbit_ct_broker_helpers:add_code_path_to_all_nodes(Config, HandlerMod),
@@ -2221,7 +2283,7 @@ test_connection_properties_with_advertised_hints(Config) ->
               rpc(Config, 0, application, set_env, [rabbitmq_stream, KH, undefined]),
               rpc(Config, 0, application, set_env, [rabbitmq_stream, KP, undefined])
       end, [gen_tcp, ssl]),
-    
+
     ok.
 
 test_resolve_offset_spec(Config) ->

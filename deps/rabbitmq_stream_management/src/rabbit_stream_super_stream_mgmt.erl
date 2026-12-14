@@ -58,13 +58,19 @@ is_authorized(ReqData, Context) ->
 
 accept_content(ReqData0, #context{user = User} = Context) ->
     VHost = rabbit_mgmt_util:id(vhost, ReqData0),
-    Name = rabbit_mgmt_util:id(name, ReqData0),
-    case rabbit_stream_utils:check_super_stream_permitted(VHost, Name, User) of
+    case rabbit_stream_utils:enforce_correct_name(
+           rabbit_mgmt_util:id(name, ReqData0)) of
+        {ok, Name} ->
+            case rabbit_stream_utils:check_super_stream_permitted(VHost, Name, User) of
+                error ->
+                    rabbit_web_dispatch_access_control:not_authorised(
+                      <<"Access refused.">>, ReqData0, Context);
+                ok ->
+                    maybe_create_super_stream(ReqData0, Context, VHost, Name)
+            end;
         error ->
-            rabbit_web_dispatch_access_control:not_authorised(
-              <<"Access refused.">>, ReqData0, Context);
-        ok ->
-            maybe_create_super_stream(ReqData0, Context, VHost, Name)
+            rabbit_mgmt_util:bad_request(<<"Invalid super stream name">>,
+                                         ReqData0, Context)
     end.
 
 maybe_create_super_stream(ReqData0, Context, VHost, Name) ->
@@ -80,8 +86,12 @@ maybe_create_super_stream(ReqData0, Context, VHost, Name) ->
                                end,
               case validate_partitions_or_binding_keys(PartitionsBin, BindingKeysBin, ReqData, Context) of
                   ok ->
-                      Arguments = maps:get(arguments, BodyMap, #{}),
-                      case get_node(BodyMap) of
+                      Arguments = rabbit_mgmt_format:copy_binaries(
+                                    maps:get(arguments, BodyMap, #{})),
+                      case rabbit_mgmt_util:get_node(BodyMap) of
+                          {error, invalid_node} ->
+                              rabbit_mgmt_util:bad_request(
+                                <<"Invalid node name">>, ReqData, Context);
                           {error, not_member} ->
                               N = maps:get(<<"node">>, BodyMap, <<>>),
                               Msg = list_to_binary(
@@ -92,7 +102,7 @@ maybe_create_super_stream(ReqData0, Context, VHost, Name) ->
                               case PartitionsBin of
                                   undefined ->
                                       BindingKeys =
-                                          rabbit_stream_utils:binding_keys(BindingKeysBin),
+                                          [binary:copy(K) || K <- rabbit_stream_utils:binding_keys(BindingKeysBin)],
                                       Streams =
                                         rabbit_stream_utils:streams_from_binding_keys(Name, BindingKeys),
                                       check_and_create_super_stream(
@@ -121,12 +131,6 @@ maybe_create_super_stream(ReqData0, Context, VHost, Name) ->
 
 
 %%-------------------------------------------------------------------
-get_node(Props) ->
-    case maps:get(<<"node">>, Props, undefined) of
-        undefined -> {ok, node()};
-        N         -> rabbit_nodes:resolve_member(binary_to_list(N))
-    end.
-
 check_and_create_super_stream(NodeName, VHost, SuperStream, Streams,
                               Arguments, RoutingKeys, ReqData,
                               #context{user = User} = Context) ->
@@ -169,7 +173,7 @@ validate_partitions_or_binding_keys(undefined, BindingKeysBin, ReqData, Context)
   when is_binary(BindingKeysBin) ->
     %% Fast-fail approximation shield, protect against OOM
     %% (doesn't account for <<",,,">> or <<"   ,   ,   ">>)
-    ApproxKeys = length(binary:matches(BindingKeysBin, <<",">>)) + 1,
+    ApproxKeys = count_commas(BindingKeysBin, 0) + 1,
     case rabbit_stream_utils:validate_super_stream_max_partitions(ApproxKeys) of
         true ->
             %% Bounded exact validation.
@@ -193,6 +197,13 @@ validate_partitions_or_binding_keys(undefined, _, _, _) ->
     ok;
 validate_partitions_or_binding_keys(_, _, ReqData, Context) ->
     rabbit_mgmt_util:bad_request("Specify partitions or binding keys, not both", ReqData, Context).
+
+count_commas(<<$,, Rest/binary>>, N) ->
+    count_commas(Rest, N + 1);
+count_commas(<<_, Rest/binary>>, N) ->
+    count_commas(Rest, N);
+count_commas(<<>>, N) ->
+    N.
 
 validate_partitions(PartitionsBin, ReqData, Context) ->
     try

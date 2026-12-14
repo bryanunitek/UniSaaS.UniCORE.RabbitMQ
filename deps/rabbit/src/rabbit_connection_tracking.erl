@@ -39,6 +39,9 @@
 -export([count_local_tracked_items_in_vhost/1,
          count_local_tracked_items_of_user/1]).
 
+-export([close_connections_of_user_in_vhost/3,
+         close_local_connections_of_user_in_vhost/3]).
+
 -include_lib("rabbit_common/include/rabbit.hrl").
 -include_lib("kernel/include/logger.hrl").
 
@@ -148,7 +151,33 @@ handle_cast({user_deleted, Details}) ->
     ?LOG_INFO("Closing all connections for user '~ts' because the user is being deleted", [Username]),
     shutdown_tracked_items(
         list_of_user(Username),
-        rabbit_misc:format("user '~ts' is deleted", [Username])).
+        rabbit_misc:format("user '~ts' is deleted", [Username]));
+handle_cast({permission_deleted, Details}) ->
+    Username = pget(user, Details),
+    VHost = pget(vhost, Details),
+    ?LOG_INFO("Closing all connections for user '~ts' in vhost '~ts' because "
+              "the user's permissions in that virtual host were cleared", [Username, VHost]),
+    shutdown_tracked_items(
+        [Conn || Conn = #tracked_connection{vhost = V} <- list_of_user(Username),
+                 V =:= VHost],
+        rabbit_misc:format("permissions of user '~ts' in vhost '~ts' were cleared",
+                           [Username, VHost])).
+
+-spec close_connections_of_user_in_vhost(rabbit_types:username(), rabbit_types:vhost(),
+                                         string()) -> ok.
+close_connections_of_user_in_vhost(Username, VHost, Message) ->
+    erpc:multicast(rabbit_nodes:list_running(), ?MODULE,
+                   close_local_connections_of_user_in_vhost, [Username, VHost, Message]).
+
+-spec close_local_connections_of_user_in_vhost(rabbit_types:username(), rabbit_types:vhost(),
+                                               string()) -> ok.
+close_local_connections_of_user_in_vhost(Username, VHost, Message) ->
+    %% Give peer metadata store replicas a moment to get the memo.
+    _ = rabbit_khepri:fence(30_000),
+    close_connections(
+      ets:match_object(?TRACKED_CONNECTION_TABLE,
+                       #tracked_connection{username = Username, vhost = VHost, _ = '_'}),
+      Message).
 
 -spec register_tracked(rabbit_types:tracked_connection()) -> ok.
 -dialyzer([{nowarn_function, [register_tracked/1]}]).
