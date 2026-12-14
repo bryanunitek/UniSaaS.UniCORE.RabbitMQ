@@ -13,7 +13,7 @@
 -export([exchange/1, user/1, internal_user/1, binding/1, url/2, internal_owner/1]).
 -export([pack_binding_props/2, tokenise/1]).
 -export([to_amqp_table/1, listener/1, web_context/1, properties/1, basic_properties/1]).
--export([record/2, to_basic_properties/1]).
+-export([record/2, to_basic_properties/1, copy_binaries/1]).
 -export([addr/1, port/1]).
 -export([prepare_for_encoding/1]).
 -export([print/2, print/1]).
@@ -399,14 +399,22 @@ quote_binding(Name) ->
 tokenise("") ->
     [];
 tokenise(Str) ->
-    Count = string:cspan(Str, "~"),
-    case length(Str) of
-        Count -> [Str];
-        _     -> [string:sub_string(Str, 1, Count) |
-                  tokenise(string:sub_string(Str, Count + 2))]
+    case lists:splitwith(fun(C) -> C =/= $~ end, Str) of
+        {Token, []}         -> [Token];
+        {Token, [_ | Rest]} -> [Token | tokenise(Rest)]
     end.
 
-to_amqp_table(V) -> rabbit_misc:to_amqp_table(V).
+to_amqp_table(V) -> rabbit_misc:to_amqp_table(copy_binaries(V)).
+
+%% Decoded JSON strings are sub-binaries that keep the whole request body alive.
+copy_binaries(B) when is_binary(B) ->
+    binary:copy(B);
+copy_binaries(M) when is_map(M) ->
+    maps:fold(fun(K, V, Acc) -> Acc#{copy_binaries(K) => copy_binaries(V)} end, #{}, M);
+copy_binaries(L) when is_list(L) ->
+    [copy_binaries(E) || E <- L];
+copy_binaries(T) ->
+    T.
 
 url(Fmt, Vals) ->
     print(Fmt, [rabbit_http_util:quote_plus(V) || V <- Vals]).
@@ -488,15 +496,17 @@ record(Record, Fields) ->
 
 to_basic_properties(Props) when is_map(Props) ->
     E = fun err/2,
-    Fmt = fun (headers,       H)                    -> to_amqp_table(H);
-              (delivery_mode, V) when is_integer(V) -> V;
-              (delivery_mode, _V)                   -> E(not_int,delivery_mode);
-              (priority,      V) when is_integer(V) -> V;
-              (priority,      _V)                   -> E(not_int, priority);
-              (timestamp,     V) when is_integer(V) -> V;
-              (timestamp,     _V)                   -> E(not_int, timestamp);
-              (_,             V) when is_binary(V)  -> V;
-              (K,            _V)                    -> E(not_string, K)
+    Fmt = fun (headers,       H) when is_map(H); H =:= [] -> to_amqp_table(H);
+              (headers,       _H)                         -> E(not_table, headers);
+              (delivery_mode, V) when is_integer(V)       -> V;
+              (delivery_mode, _V)                         -> E(not_int,delivery_mode);
+              (priority,      V) when is_integer(V)       -> V;
+              (priority,      _V)                         -> E(not_int, priority);
+              (timestamp,     V) when is_integer(V)       -> V;
+              (timestamp,     _V)                         -> E(not_int, timestamp);
+              (K,             V) when byte_size(V) > 255  -> E(string_too_long, K);
+              (_,             V) when is_binary(V)        -> V;
+              (K,             _V)                         -> E(not_string, K)
           end,
     {Res, _Ix} = lists:foldl(
                    fun (K, {P, Ix}) ->
@@ -506,7 +516,11 @@ to_basic_properties(Props) when is_map(Props) ->
                             end, Ix + 1}
                    end, {#'P_basic'{}, 2},
                    record_info(fields, 'P_basic')),
-    Res.
+    try rabbit_framing_amqp_0_9_1:encode_properties(Res) of
+        _ -> Res
+    catch
+        exit:content_properties_shortstr_overflow -> err(string_too_long, headers)
+    end.
 
 -spec err(term(), term()) -> no_return().
 err(A, B) ->

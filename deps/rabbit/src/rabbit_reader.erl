@@ -277,34 +277,25 @@ socket_error(Reason) ->
 
 inet_op(F) -> rabbit_misc:throw_on_error(inet_error, F).
 
-socket_op(Sock, Fun) ->
-    RealSocket = rabbit_net:unwrap_socket(Sock),
-    case Fun(Sock) of
-        {ok, Res}       -> Res;
-        {error, Reason} -> socket_error(Reason),
-                           _ = rabbit_net:fast_close(RealSocket),
-                           exit(normal)
-    end.
-
 -spec start_connection(pid(), {pid(), pid()}, ranch:ref(), any(), rabbit_net:socket()) ->
           no_return().
 
 start_connection(Parent, HelperSups, RanchRef, Deb, Sock) ->
     process_flag(trap_exit, true),
     RealSocket = rabbit_net:unwrap_socket(Sock),
-    Name = case rabbit_net:connection_string(Sock, inbound) of
-               {ok, Str}         -> list_to_binary(Str);
+    Ends = case rabbit_net:socket_ends(Sock, inbound) of
+               {ok, Res}         -> Res;
                {error, enotconn} -> _ = rabbit_net:fast_close(RealSocket),
                                     exit(normal);
                {error, Reason}   -> socket_error(Reason),
                                     _ = rabbit_net:fast_close(RealSocket),
                                     exit(normal)
            end,
+    Name = list_to_binary(rabbit_net:ends_to_string(Ends)),
     {ok, HandshakeTimeout} = application:get_env(rabbit, handshake_timeout),
     InitialFrameMax = application:get_env(rabbit, initial_frame_max, ?FRAME_MIN_SIZE),
     erlang:send_after(HandshakeTimeout, self(), handshake_timeout),
-    {PeerHost, PeerPort, Host, Port} =
-        socket_op(Sock, fun (S) -> rabbit_net:socket_ends(S, inbound) end),
+    {PeerHost, PeerPort, Host, Port} = Ends,
     ?store_proc_name(Name),
     ConnectedAt = os:system_time(millisecond),
     State = #v1{parent              = Parent,
@@ -1422,9 +1413,9 @@ handle_method0(#'connection.update_secret'{new_secret = NewSecret, reason = Reas
           [dynamic_connection_name(ConnName), Username, Reason]),
         State1 = State#v1{connection = Conn#connection{user = User1}},
         maybe_start_credential_expiry_timer(User1, State1);
-      {refused, Message, _Args} ->
-        ?LOG_ERROR("Secret update was refused for user '~ts': ~tp",
-                                    [Username, Message]),
+      {refused, Fmt, FmtArgs} ->
+        ?LOG_ERROR("Secret update was refused for user '~ts': ~ts",
+                   [Username, rabbit_misc:format(Fmt, FmtArgs)]),
         rabbit_misc:protocol_error(not_allowed, "New secret was refused by one of the backends", []);
       {error, Message} ->
         ?LOG_ERROR("Secret update for user '~ts' failed: ~tp",
@@ -1505,6 +1496,8 @@ validate_negotiated_integer_value(Field, Min, ClientValue) ->
 %% keep dialyzer happy
 -spec fail_negotiation(atom(), 'min' | 'max', integer(), integer()) ->
           no_return().
+%% The spec allows closing the socket without `connection.close` here.
+%% Replying lets the client report the reason.
 fail_negotiation(Field, MinOrMax, ServerValue, ClientValue) ->
     {S1, S2} = case MinOrMax of
                    min -> {lower,  minimum};
@@ -1513,7 +1506,7 @@ fail_negotiation(Field, MinOrMax, ServerValue, ClientValue) ->
     ClientValueDetail = get_client_value_detail(Field, ClientValue),
     rabbit_misc:protocol_error(
       not_allowed, "negotiated ~w = ~w~ts is ~w than the ~w allowed value (~w)",
-      [Field, ClientValue, ClientValueDetail, S1, S2, ServerValue], 'connection.tune').
+      [Field, ClientValue, ClientValueDetail, S1, S2, ServerValue]).
 
 get_env(Key) ->
     {ok, Value} = application:get_env(rabbit, Key),

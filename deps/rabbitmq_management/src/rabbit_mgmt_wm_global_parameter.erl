@@ -12,6 +12,7 @@
          is_authorized/2, allowed_methods/2, accept_content/2,
          delete_resource/2]).
 -export([variances/2]).
+-export([requires_administrator_for_reads/1]).
 
 -import(rabbit_misc, [pget/2]).
 
@@ -61,7 +62,8 @@ to_json(ReqData, Context) ->
 accept_content(ReqData0, Context = #context{user = #user{username = Username}}) ->
     rabbit_mgmt_util:with_decode(
       [value], ReqData0, Context,
-      fun([Value], _, ReqData) ->
+      fun(Values, _, ReqData) ->
+          [Value] = rabbit_mgmt_format:copy_binaries(Values),
           Val = if is_map(Value) -> maps:to_list(Value);
                     true         -> Value
                 end,
@@ -99,5 +101,8 @@ raw_name(ReqData) -> rabbit_mgmt_util:id(name, ReqData).
 
 requires_administrator(Method, Name) when Method =:= <<"PUT">>; Method =:= <<"DELETE">> ->
     lists:member(Name, ?ADMINISTRATOR_ONLY_PARAMETERS);
-requires_administrator(_, _) ->
-    false.
+requires_administrator(_, Name) ->
+    requires_administrator_for_reads(Name).
+
+requires_administrator_for_reads(Name) ->
+    lists:member(Name, [?MQTT_PORT_TO_VHOST_MAPPING, ?MQTT_DEFAULT_VHOSTS]).

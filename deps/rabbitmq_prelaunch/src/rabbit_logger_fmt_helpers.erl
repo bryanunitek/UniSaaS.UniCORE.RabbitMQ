@@ -151,7 +151,19 @@ format_msg1({report, Report}, Meta, Config) ->
     FormattedReport = format_report(Report, Meta, Config),
     format_msg1(FormattedReport, Meta, Config);
 format_msg1({Format, Args}, _, _) ->
-    io_lib:format(Format, Args, [{chars_limit, ?FORMAT_CHARS_LIMIT}]).
+    {Format1, Args1} = limit_depth(Format, Args),
+    io_lib:format(Format1, Args1, [{chars_limit, ?FORMAT_CHARS_LIMIT}]).
+
+%% `chars_limit` ignores `~p` indentation, so `~p` and `~w` get depth limits.
+limit_depth(Format, Args) ->
+    Specs = lists:map(fun limit_spec/1, io_lib:scan_format(Format, Args)),
+    io_lib:unscan_format(Specs).
+
+limit_spec(#{control_char := C, args := [Term]} = Spec)
+  when C =:= $p; C =:= $w ->
+    Spec#{control_char := C - 32, args := [Term, ?FORMAT_DEPTH_LIMIT]};
+limit_spec(Spec) ->
+    Spec.
 
 format_report(
   #{label := {application_controller, _}} = Report, Meta, Config) ->
